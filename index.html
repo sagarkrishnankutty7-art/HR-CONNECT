@@ -1,0 +1,347 @@
+<!DOCTYPE html>
+<!--
+FIRESTORE RULES (Firebase console > Firestore Database > Rules > paste > Publish):
+
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAdmin(){ return request.auth != null && exists(/databases/$(database)/documents/admins/$(request.auth.uid)); }
+    function mine(emp){ return request.auth != null && get(/databases/$(database)/documents/employees/$(emp)).data.uid == request.auth.uid; }
+    match /admins/{u}      { allow read: if request.auth != null && request.auth.uid == u; }
+    match /loginmeta/{id}  { allow read: if true; allow write: if isAdmin(); }
+    match /employees/{id}  { allow read: if isAdmin() || (request.auth != null && resource.data.uid == request.auth.uid); allow write: if isAdmin(); }
+    match /pw/{id}         { allow read, write: if isAdmin() || mine(id); }
+    match /att/{id}        { allow read: if isAdmin() || mine(resource.data.emp);
+                             allow create, update: if isAdmin() || mine(request.resource.data.emp);
+                             allow delete: if isAdmin(); }
+    match /leavereq/{id}   { allow read: if isAdmin() || mine(resource.data.emp);
+                             allow create: if mine(request.resource.data.emp) && request.resource.data.status == 'Pending';
+                             allow update, delete: if isAdmin(); }
+  }
+}
+-->
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Attendance Tracker</title>
+<style>
+:root{--bg:#f6f7f9;--card:#fff;--tx:#1b1f24;--mu:#667085;--bd:#e3e6ea;--ac:#2f6fed;--ok:#1a7f4b;--bad:#c0392b;--wa:#b26b00;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#14171b;--card:#1d2127;--tx:#e8eaed;--mu:#9aa3ae;--bd:#2d333b;--ac:#6b9bff;--ok:#4cc38a;--bad:#ff7b6e;--wa:#e9b44c;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--tx);font:15px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+.w{max-width:980px;margin:0 auto;padding:16px}
+h1{font-size:20px;margin:0}h2{font-size:16px;margin:0 0 10px}
+.top{display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:12px;flex-wrap:wrap}
+.tag{font-size:12px;color:var(--mu)}
+.tabs{display:flex;gap:6px;margin-bottom:12px;overflow-x:auto}
+.tabs button{background:var(--card);color:var(--tx);border:1px solid var(--bd);padding:8px 14px;border-radius:8px;cursor:pointer;white-space:nowrap}
+.tabs button.on{background:var(--ac);color:#fff;border-color:var(--ac)}
+.c{background:var(--card);border:1px solid var(--bd);border-radius:12px;padding:14px;margin-bottom:12px}
+.sc{overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-size:14px}
+th,td{text-align:left;padding:8px 6px;border-bottom:1px solid var(--bd);white-space:nowrap}
+th{color:var(--mu);font-weight:600;font-size:12px}
+input,select,textarea{background:var(--bg);color:var(--tx);border:1px solid var(--bd);border-radius:8px;padding:8px;font:inherit;max-width:100%}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:8px}
+button.b{background:var(--ac);color:#fff;border:0;border-radius:8px;padding:9px 16px;cursor:pointer;font:inherit}
+button.g{background:transparent;color:var(--ac);border:1px solid var(--bd);border-radius:8px;padding:6px 10px;cursor:pointer;font:inherit}
+button:disabled{opacity:.5}
+.big{width:100%;padding:18px;font-size:18px;border-radius:12px}
+.p{color:var(--ok)}.a{color:var(--bad)}.l{color:var(--wa)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px}
+.st{text-align:center;padding:10px;border:1px solid var(--bd);border-radius:10px}.st b{display:block;font-size:24px}
+.msg{padding:30px 10px;text-align:center;color:var(--mu)}
+.login{max-width:360px;margin:8vh auto}.login input{width:100%;margin-bottom:10px}
+.o{color:var(--mu)}.pill{font-weight:inherit}.demo{margin-top:16px;padding-top:12px;border-top:1px dashed var(--bd)}a{color:var(--ac)}
+</style></head><body><div class="w" id="app"><div class="msg">Loading…</div></div>
+<script type="module">
+/* ====== 1. PASTE YOUR FIREBASE WEB APP CONFIG HERE ====== */
+const FIREBASE_CONFIG={apiKey:"",authDomain:"",projectId:"",appId:""};
+const START="09:30",OFFD=[0]; // check-ins after this time are marked Late
+/* ======================================================== */
+
+const $=s=>document.querySelector(s);
+const esc=v=>String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const pad=n=>String(n).padStart(2,"0");
+const ymd=d=>d.getFullYear()+"-"+pad(d.getMonth()+1)+"-"+pad(d.getDate());
+const hm=i=>{if(!i)return"–";const d=new Date(i);return pad(d.getHours())+":"+pad(d.getMinutes())};
+const today=()=>ymd(new Date());
+const OFF=["Resigned","Inactive"],ST=["Active","Probation","Notice Period","Resigned","Inactive"];
+const isAct=e=>!OFF.includes(e.status);
+const mail=(id,v)=>id.toLowerCase()+".v"+v+"@att.app";
+const ok=/^[A-Za-z0-9_.-]+$/;
+const S={emps:{},attM:{},attT:{},lv:[],tab:"today",mon:today().slice(0,7),err:"",note:"",admin:false,user:null};
+const DEMO=new URLSearchParams(location.search).has("demo")||!FIREBASE_CONFIG.apiKey; // no config pasted = demo mode
+let A={},Au={},F={},LOADFAIL=false;
+if(DEMO)({A,Au,F}=demo());
+else if(FIREBASE_CONFIG.apiKey){try{const u="https://www.gstatic.com/firebasejs/10.12.2/firebase-";[A,Au,F]=await Promise.all(["app","auth","firestore"].map(n=>import(u+n+".js")))}catch(e){LOADFAIL=true}}
+const {initializeApp,getAuth,signInWithEmailAndPassword,createUserWithEmailAndPassword,signOut,onAuthStateChanged,updatePassword,getFirestore,doc,getDoc,setDoc,updateDoc,deleteDoc,addDoc,collection,query,where,onSnapshot,getDocs}={...A,...Au,...F};
+const configured=DEMO||!!(FIREBASE_CONFIG.apiKey&&initializeApp);
+let app,auth,db,secAuth,subs=[],mSub;
+
+const late=i=>i&&hm(i)>START;
+const day=(e,d)=>S.attM[e+"_"+d]||S.attT[e+"_"+d];
+const onLv=(e,d)=>S.lv.some(l=>l.emp===e&&l.status==="Approved"&&l.from<=d&&d<=l.to);
+const isOff=d=>OFFD.includes(new Date(d+"T00:00").getDay());
+function status(e,d){const r=day(e,d);if(r?.in)return late(r.in)?["Late","l"]:["Present","p"];
+  const E=S.emps[e]||(S.empId===e?S.emp:0);if(E?.doj&&d<E.doj||d>today())return["–","o"];
+  if(onLv(e,d))return["On leave","l"];if(isOff(d))return["Weekly off","o"];return d===today()?["Not marked","a"]:["Absent","a"]}
+const mdays=m=>{const[y,mo]=m.split("-").map(Number);return Array.from({length:new Date(y,mo,0).getDate()},(_,i)=>m+"-"+pad(i+1))};
+const dl=(n,t)=>{const a=document.createElement("a");a.href=URL.createObjectURL(new Blob(["\uFEFF"+t],{type:"text/csv"}));a.download=n;a.click()};
+const csvq=v=>{v=String(v??"");if(/^[=+\-@\t\r]/.test(v))v="'"+v;return '"'+v.replace(/"/g,'""')+'"'};
+
+/* ---------- boot ---------- */
+if(!configured){$("#app").innerHTML=LOADFAIL?'<div class="c"><h2>Cannot reach Firebase</h2><p>The Firebase libraries did not load. Check your internet connection and reload the page.</p></div>':'<div class="c login" style="max-width:520px"><h2>Setup needed</h2><p>Open this file in a text editor and paste your Firebase web app config where it says <b>PASTE YOUR FIREBASE WEB APP CONFIG HERE</b>.</p><p>Want to look around first? The demo runs fully in your browser with sample employees and no Firebase account.</p><a class="b big" style="display:block;text-align:center;text-decoration:none;font-size:16px;padding:12px;border-radius:12px;background:var(--ac);color:var(--onac)" href="?demo=1">Run the demo</a></div>'}
+else{
+  app=initializeApp(FIREBASE_CONFIG);auth=getAuth(app);db=getFirestore(app);secAuth=getAuth(initializeApp(FIREBASE_CONFIG,"sec"));
+  onAuthStateChanged(auth,async u=>{
+    unsub();S.user=u;S.admin=false;S.emp=null;S.must=false;
+    if(!u){render();return}
+    try{
+      if((await getDoc(doc(db,"admins",u.uid))).exists()){S.admin=true;startAdmin()}
+      else{
+        const q=await getDocs(query(collection(db,"employees"),where("uid","==",u.uid)));
+        if(q.empty){S.err="This login is no longer valid. Please contact HR.";await signOut(auth);return}
+        S.empId=q.docs[0].id;S.emp=q.docs[0].data();
+        if(!isAct(S.emp)){S.err="Your ID is inactive. Please contact HR.";await signOut(auth);return}
+        const pw=await getDoc(doc(db,"pw",S.empId));S.must=pw.exists()&&pw.data().mustChange===true;
+        S.tab="mark";startEmp();
+      }
+    }catch(e){S.err=e.message;await signOut(auth);return}
+    render();
+  });
+  render();
+}
+function unsub(){subs.forEach(f=>f());subs=[];mSub&&mSub();mSub=null;S.emps={};S.attM={};S.attT={};S.lv=[]}
+const sub=(q,f)=>subs.push(onSnapshot(q,s=>{f(s);render(true)},e=>{S.err=e.message;render()}));
+const toMap=s=>{const m={};s.docs.forEach(d=>m[d.id]=d.data());return m};
+function subMonth(){mSub&&mSub();mSub=onSnapshot(query(collection(db,"att"),where("date",">=",S.mon+"-01"),where("date","<=",S.mon+"-31")),s=>{S.attM=toMap(s);render(true)},e=>{S.err=e.message;render()})}
+function startAdmin(){
+  S.tab="today";
+  sub(collection(db,"employees"),s=>S.emps=toMap(s));
+  sub(query(collection(db,"att"),where("date","==",today())),s=>S.attT=toMap(s));
+  subMonth();
+  sub(collection(db,"leavereq"),s=>S.lv=s.docs.map(d=>({id:d.id,...d.data()})));
+}
+function startEmp(){
+  sub(query(collection(db,"att"),where("emp","==",S.empId)),s=>S.attM=toMap(s));
+  sub(query(collection(db,"leavereq"),where("emp","==",S.empId)),s=>S.lv=s.docs.map(d=>({id:d.id,...d.data()})));
+}
+
+/* ---------- render ---------- */
+function render(keep){
+  const a=$("#app");if(!a||!configured)return;
+  if($("#frm"))S.form=collect();
+  const ae=document.activeElement,fid=keep&&ae&&ae.id,pos=fid&&ae.selectionStart;
+  const sv=keep?[...a.querySelectorAll("input[id],textarea[id],select[id]")].filter(x=>x.type!=="file").map(x=>[x.id,x.value]):[];
+  if(!S.user)a.innerHTML=loginView();
+  else if(S.admin)a.innerHTML=adminView();
+  else if(S.emp)a.innerHTML=S.must?pwView(true):empView();
+  else a.innerHTML='<div class="msg">Loading…</div>';
+  sv.forEach(([i,v])=>{const x=document.getElementById(i);if(x&&x.value!==v)x.value=v});
+  if(fid){const x=document.getElementById(fid);if(x){x.focus();try{x.setSelectionRange(pos,pos)}catch(e){}}}
+}
+const head=r=>`<div class="top"><div><h1>Attendance Tracker${DEMO?' <span class="pill o">Demo</span>':""}</h1><div class="tag">${r}</div></div><div><button class="g" data-act="out">Sign out</button></div></div>${S.err?`<div class="c a" role="alert">${esc(S.err)}</div>`:""}${S.note?`<div class="c p" role="status">${esc(S.note)}</div>`:""}`;
+function loginView(){
+  const id=new URLSearchParams(location.search).get("id")||"";
+  return `<div class="c login"><h1>Attendance Tracker</h1><div class="tag" style="margin-bottom:14px">${S.la?"Admin login":"Employee login"}</div>
+  ${S.err?`<div class="a" style="margin-bottom:8px">${esc(S.err)}</div>`:""}
+  <input id="lu" aria-label="User ID" placeholder="${S.la?"Admin user ID":"Employee ID"}" value="${S.la?(DEMO?"sagar":""):esc(id)}" autocomplete="username"><input id="lp" aria-label="Password" type="password" value="${S.la&&DEMO?"123456":""}" placeholder="Password" autocomplete="current-password">
+  <button class="b big" data-act="login" style="font-size:16px;padding:12px">Sign in</button>
+  <div class="tag" style="margin-top:12px;text-align:center"><a href="#" data-act="swap">${S.la?"Employee login":"Admin login"}</a></div>
+  ${DEMO?`<div class="demo"><div class="tag" style="margin-bottom:8px">Demo mode: no Firebase config is pasted yet, so sample data runs in this tab and resets on reload. <br><b>Admin:</b> ID sagar · password 123456<br><b>Employee:</b> ID EMP001 (to EMP009) · password demo1234<br><b>First-time employee:</b> ID EMP010 · password EMP010</div><div class="row"><button class="g" data-act="demo" data-u="sagar@att.app" data-p="123456">Open as admin</button><button class="g" data-act="demo" data-u="${mail("EMP001",1)}" data-p="demo1234">Open as employee</button><button class="g" data-act="demo" data-u="${mail("EMP010",1)}" data-p="EMP010">First-time employee</button></div></div>`:""}</div>`;
+}
+function pwView(force){
+  return (force?`<div class="top"><h1>Attendance Tracker</h1></div>`:"")+`<div class="c" style="max-width:420px;margin:${force?"6vh":"0"} auto"><h2>${force?"Set your new password":"Change password"}</h2>${force?'<div class="tag" style="margin-bottom:8px">This is your first login. Please choose a new password (at least 6 characters).</div>':""}
+  ${S.err?`<div class="a" style="margin-bottom:8px">${esc(S.err)}</div>`:""}
+  <div class="row"><input id="n1" type="password" value="${S.la&&DEMO?"123456":""}" placeholder="New password" autocomplete="new-password"></div><div class="row"><input id="n2" type="password" value="${S.la&&DEMO?"123456":""}" placeholder="Confirm new password" autocomplete="new-password"></div>
+  <button class="b" data-act="pw">Save password</button></div>`;
+}
+
+/* ---------- employee ---------- */
+function empView(){
+  const id=S.empId,d=today(),r=day(id,d);
+  const t=[["mark","Mark attendance"],["hist","My attendance"],["leave","Apply leave"],["pw","Password"]];
+  let body="";
+  if(S.tab==="hist"){
+    const R=mdays(S.mon).filter(x=>x<=d).reverse().map(x=>({x,s:status(id,x),q:day(id,x)})),n=k=>R.filter(r=>r.s[0]===k).length;
+    body=`<div class="c"><div class="row"><input type="month" id="mo" aria-label="Month" value="${S.mon}"></div><div class="grid" style="margin-bottom:12px"><div class="st"><b class="p">${n("Present")+n("Late")}</b>Present</div><div class="st"><b class="l">${n("Late")}</b>Late</div><div class="st"><b class="l">${n("On leave")}</b>On leave</div><div class="st"><b class="a">${n("Absent")}</b>Absent</div></div><div class="sc"><table><tr><th>Date</th><th>Status</th><th>In</th><th>Out</th></tr>${R.map(r=>`<tr><td>${r.x}</td><td><span class="pill ${r.s[1]}">${r.s[0]}</span></td><td>${hm(r.q?.in)}</td><td>${hm(r.q?.out)}</td></tr>`).join("")}</table></div></div>`;
+  }else if(S.tab==="leave"){
+    const items=S.lv.slice().sort((a,b)=>b.from.localeCompare(a.from));
+    body=`<div class="c"><h2>Apply for leave</h2><div class="row"><select id="lt"><option>Casual</option><option>Sick</option><option>Earned</option><option>Other</option></select><label class="tag">From <input type="date" id="lf" value="${d}"></label><label class="tag">To <input type="date" id="le" value="${d}"></label></div><div class="row"><textarea id="lr" rows="2" placeholder="Reason" style="width:100%"></textarea></div><button class="b" data-act="apply">Submit request</button></div>
+    <div class="c sc"><h2>My requests</h2><table><tr><th>Type</th><th>Dates</th><th>Status</th></tr>${items.map(i=>`<tr><td>${esc(i.type)}</td><td>${esc(i.from)} → ${esc(i.to)}</td><td><span class="pill ${i.status==="Approved"?"p":i.status==="Rejected"?"a":"l"}">${i.status}</span></td></tr>`).join("")||'<tr><td colspan="3" class="tag">None yet.</td></tr>'}</table></div>`;
+  }else if(S.tab==="pw")body=pwView(false);
+  else{const[ss,sc]=status(id,d);body=`<div class="c"><h2>Today · ${d}</h2><div class="tag" id="clk" style="margin-bottom:10px">&nbsp;</div><div class="grid" style="margin-bottom:12px"><div class="st"><b>${hm(r?.in)}</b>Check-in</div><div class="st"><b>${hm(r?.out)}</b>Check-out</div><div class="st"><b><span class="pill ${sc}">${ss}</span></b>Status</div></div>
+  ${!r?.in?'<button class="b big" data-act="in">Check in</button>':!r?.out?'<button class="b big" data-act="outt">Check out</button>':'<div class="msg p">Attendance completed for today. Thank you!</div>'}<div class="tag" style="margin-top:10px">Check-ins after ${START} are marked late.</div></div>`}
+  return head(esc(S.emp.name)+" · "+esc(id))+`<div class="tabs">${t.map(([k,v])=>`<button class="${S.tab===k?"on":""}" data-act="tab" data-k="${k}">${v}</button>`).join("")}</div>`+body;
+}
+
+/* ---------- admin ---------- */
+const active=()=>Object.entries(S.emps).filter(([,e])=>isAct(e));
+const hit=(id,e)=>!S.q||(id+" "+e.name).toLowerCase().includes(S.q.toLowerCase());
+const srch='<input id="q" type="search" aria-label="Search" placeholder="Search name or ID" value="${esc(S.q||"")}">';
+function adminView(){
+  const t=[["today","Today"],["emps","Employees"],["leaves","Leave requests"],["report","Monthly report"]],pend=S.lv.filter(i=>i.status==="Pending").length;
+  return head("Main Admin")+`<div class="tabs">${t.map(([k,v])=>`<button class="${S.tab===k?"on":""}" data-act="tab" data-k="${k}">${v}${k==="leaves"&&pend?" ("+pend+")":""}</button>`).join("")}</div>`+({today:aToday,emps:aEmps,leaves:aLeaves,report:aReport}[S.tab]||aToday)();
+}
+function aToday(){
+  const d=today(),L=active();let p=0,ab=0,lv=0;
+  const all=L.map(([id,e])=>{const[s,c]=status(id,d);if(s==="Present"||s==="Late")p++;else if(s==="On leave")lv++;else if(s!=="Weekly off")ab++;return{id,e,s,c,r:day(id,d)}});
+  const rows=all.filter(x=>hit(x.id,x.e)).map(({id,e,s,c,r})=>`<tr><td>${esc(e.name)}</td><td>${esc(id)}</td><td>${esc(e.manager)}</td><td><span class="pill ${c}">${s}</span></td><td>${hm(r?.in)}</td><td>${hm(r?.out)}</td></tr>`).join("");
+  return `<div class="grid c"><div class="st"><b>${L.length}</b>Employees</div><div class="st"><b class="p">${p}</b>Present</div><div class="st"><b class="l">${lv}</b>On leave</div><div class="st"><b class="a">${ab}</b>Not marked</div></div>
+  <div class="c sc"><div class="row" style="justify-content:space-between"><h2 style="margin:0">Today’s attendance (live)</h2>${srch.replace("${esc(S.q||\"\")}",esc(S.q||""))}</div>${isOff(d)?'<div class="tag" style="margin-bottom:8px">Today is a weekly off.</div>':""}<table><tr><th>Name</th><th>ID</th><th>Manager</th><th>Status</th><th>In</th><th>Out</th></tr>${rows||'<tr><td colspan="6" class="tag">No employees match.</td></tr>'}</table></div>`;
+}
+const TPL="Employee ID,Employee Name,Gender,Date of Birth,Date of Joining,Mobile Number,Email ID,Reporting Manager,Emp Status\nEMP001,Anita Sharma,Female,14-05-1992,01-06-2022,9876543210,anita@example.com,Rahul Menon,Active\nEMP002,Karthik Raj,Male,02-11-1989,15-01-2021,9123456780,karthik@example.com,Rahul Menon,Probation\n";
+function aEmps(){
+  const rows=Object.entries(S.emps).sort().filter(([id,e])=>hit(id,e)).map(([id,e])=>`<tr><td>${esc(id)}</td><td>${esc(e.name)}</td><td>${esc(e.manager)}</td><td><span class="pill ${isAct(e)?"p":"a"}">${esc(e.status||"Active")}</span></td><td><button class="g" data-act="edit" data-id="${esc(id)}">Edit</button> <button class="g" data-act="link" data-id="${esc(id)}">Copy link</button> <button class="g" data-act="reset" data-id="${esc(id)}">Reset password</button> ${S.del===id?`<button class="g a" data-act="del2" data-id="${esc(id)}">Confirm delete</button> <button class="g" data-act="delx">Cancel</button>`:`<button class="g" data-act="del" data-id="${esc(id)}">Delete</button>`}</td></tr>`).join("");
+  return `<div class="c"><div class="row"><button class="b" data-act="new">+ Add employee</button><button class="g" data-act="pick">Bulk upload (CSV)</button><input type="file" id="fi" accept=".csv,text/csv" hidden><button class="g" data-act="tpl">Download template</button>${srch.replace("${esc(S.q||\"\")}",esc(S.q||""))}</div>
+  <div class="tag">New employees get the login: Employee ID + password = their Employee ID (they must change it on first login). Employee ID needs at least 6 characters. Share each person’s link with “Copy link”.</div></div>${empForm()}${impBox()}
+  <div class="c sc"><h2>Employees (${Object.keys(S.emps).length})</h2><table><tr><th>ID</th><th>Name</th><th>Manager</th><th>Status</th><th></th></tr>${rows||'<tr><td colspan="5" class="tag">None yet. Add one or upload a CSV.</td></tr>'}</table></div>`;
+}
+function empForm(){
+  const f=S.form;if(!f)return"";const v=k=>esc(f[k]||"");
+  const sel=(k,o)=>{const o2=f[k]&&!o.includes(f[k])?[...o,f[k]]:o;return `<select id="f_${k}">${o2.map(x=>`<option${(f[k]||o[0])===x?" selected":""}>${esc(x)}</option>`).join("")}</select>`};
+  return `<div class="c" id="frm"><h2>${f.edit?"Edit":"Add"} employee</h2>
+  <div class="row"><input id="f_id" placeholder="Employee ID *" value="${v("empId")}" ${f.edit?"readonly":""}><input id="f_name" placeholder="Employee name *" value="${v("name")}">${sel("gender",["Male","Female","Other"])}<label class="tag">DOB <input type="date" id="f_dob" value="${v("dob")}"></label><label class="tag">Joined <input type="date" id="f_doj" value="${v("doj")}"></label></div>
+  <div class="row"><input id="f_mob" placeholder="Mobile number" value="${v("mobile")}"><input id="f_email" placeholder="Email ID" value="${v("email")}"><input id="f_mgr" placeholder="Reporting manager" value="${v("manager")}">${sel("status",ST)}</div>
+  <div class="row"><button class="b" data-act="save">Save</button><button class="g" data-act="fx">Cancel</button></div></div>`;
+}
+function collect(){const g=k=>($("#f_"+k)?.value||"").trim();return{empId:g("id"),name:g("name"),gender:g("gender"),dob:g("dob"),doj:g("doj"),mobile:g("mob"),email:g("email"),manager:g("mgr"),status:g("status")||"Active",edit:S.form?.edit}}
+function impBox(){
+  const m=S.imp;if(!m)return"";
+  return `<div class="c"><h2>Upload preview</h2><div class="${m.rows.length?"p":"a"}">${m.rows.length} valid row(s)${m.errs.length?`, <span class="a">${m.errs.length} problem(s)</span>`:""}</div>
+  ${m.errs.slice(0,8).map(x=>`<div class="tag a">${esc(x)}</div>`).join("")}${m.errs.length>8?`<div class="tag">…and ${m.errs.length-8} more</div>`:""}
+  <div class="sc"><table><tr><th>ID</th><th>Name</th><th>Gender</th><th>DOB</th><th>Joined</th><th>Manager</th><th>Status</th></tr>${m.rows.slice(0,5).map(r=>`<tr><td>${esc(r.empId)}</td><td>${esc(r.name)}</td><td>${esc(r.gender)}</td><td>${esc(r.dob)}</td><td>${esc(r.doj)}</td><td>${esc(r.manager)}</td><td>${esc(r.status)}</td></tr>`).join("")}</table></div>
+  <div class="tag">Existing Employee IDs are updated; rows with problems are skipped.</div>
+  <div class="row" style="margin-top:8px"><button class="b" data-act="imp" ${m.rows.length&&!S.busy?"":"disabled"}>${S.busy?"Importing…":"Import "+m.rows.length}</button><button class="g" data-act="impx">Cancel</button></div></div>`;
+}
+function aLeaves(){
+  const all=S.lv.slice().sort((a,b)=>(a.status==="Pending"?0:1)-(b.status==="Pending"?0:1)||b.from.localeCompare(a.from));
+  const rows=all.map(i=>`<tr><td>${esc(S.emps[i.emp]?.name||i.emp)}</td><td>${esc(i.type)}</td><td>${esc(i.from)} → ${esc(i.to)}</td><td style="white-space:normal">${esc(i.reason)}</td><td><span class="pill ${i.status==="Approved"?"p":i.status==="Rejected"?"a":"l"}">${i.status}</span></td><td>${i.status==="Pending"?`<button class="g" data-act="lv" data-i="${esc(i.id)}" data-s="Approved">Approve</button> <button class="g" data-act="lv" data-i="${esc(i.id)}" data-s="Rejected">Reject</button>`:""}</td></tr>`).join("");
+  return `<div class="c sc"><h2>Leave requests</h2><table><tr><th>Employee</th><th>Type</th><th>Dates</th><th>Reason</th><th>Status</th><th></th></tr>${rows||'<tr><td colspan="6" class="tag">No requests.</td></tr>'}</table></div>`;
+}
+function report(){const D=mdays(S.mon),t=today();return active().map(([id,e])=>{let p=0,l=0,lv=0,ab=0;D.forEach(d=>{if(d>t||(e.doj&&d<e.doj))return;const r=day(id,d);if(r?.in){p++;if(late(r.in))l++}else if(onLv(id,d))lv++;else if(!isOff(d))ab++});return{n:e.name,c:id,p,l,lv,ab}})}
+function aReport(){
+  const R=report();
+  return `<div class="c"><div class="row"><input type="month" id="mo" value="${S.mon}"><button class="b" data-act="csv">Download CSV</button></div></div>
+  <div class="c sc"><table><tr><th>Name</th><th>ID</th><th>Days present</th><th>Late</th><th>Leave days</th><th>Absent</th></tr>${R.map(r=>`<tr><td>${esc(r.n)}</td><td>${esc(r.c)}</td><td>${r.p}</td><td>${r.l}</td><td>${r.lv}</td><td>${r.ab}</td></tr>`).join("")||'<tr><td colspan="6" class="tag">No data.</td></tr>'}</table></div>`;
+}
+
+/* ---------- employee create / reset ---------- */
+async function mkUser(id,v){const c=await createUserWithEmailAndPassword(secAuth,mail(id,v),id);await signOut(secAuth);return c.user.uid}
+async function createEmp(r){
+  const old=S.emps[r.empId];
+  if(old){await setDoc(doc(db,"employees",r.empId),{...r,uid:old.uid,ver:old.ver||1});return}
+  if(r.empId.length<6)throw new Error("Employee ID “"+r.empId+"” must be at least 6 characters (it is the first password).");
+  const m=await getDoc(doc(db,"loginmeta",r.empId)),v=m.exists()?m.data().v+1:1;
+  const uid=await mkUser(r.empId,v);
+  await setDoc(doc(db,"employees",r.empId),{...r,uid,ver:v});
+  await setDoc(doc(db,"loginmeta",r.empId),{v});
+  await setDoc(doc(db,"pw",r.empId),{mustChange:true});
+}
+const nd=s=>{s=s.trim();if(!s)return"";let m=s.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);if(m)return m[1]+"-"+pad(m[2])+"-"+pad(m[3]);m=s.match(/^(\d{1,2})[-\/](\d{1,2})[-\/](\d{4})$/);if(m)return m[3]+"-"+pad(m[2])+"-"+pad(m[1]);return null};
+function parseCSV(t){const R=[];let r=[],c="",q=false;t=t.replace(/^\uFEFF/,"");
+  for(let i=0;i<t.length;i++){const ch=t[i];
+    if(q){if(ch==='"'){if(t[i+1]==='"'){c+='"';i++}else q=false}else c+=ch}
+    else if(ch==='"')q=true;
+    else if(ch===","){r.push(c);c=""}
+    else if(ch==="\n"||ch==="\r"){if(ch==="\r"&&t[i+1]==="\n")i++;r.push(c);c="";if(r.some(x=>x.trim()))R.push(r);r=[]}
+    else c+=ch}
+  r.push(c);if(r.some(x=>x.trim()))R.push(r);return R}
+async function onFile(inp){
+  const f=inp.files[0];inp.value="";if(!f)return;
+  const R=parseCSV(await f.text());S.form=null;
+  const H=(R[0]||[]).map(h=>h.toLowerCase().replace(/[^a-z0-9]/g,"")),ix=k=>H.indexOf(k);
+  if(ix("employeeid")<0||ix("employeename")<0){S.imp={rows:[],errs:["The first row must be the header with at least “Employee ID” and “Employee Name”. Please use the template."]};render();return}
+  const rows=[],errs=[],seen=new Set();
+  R.slice(1,501).forEach((r,i)=>{const g=k=>ix(k)<0?"":(r[ix(k)]||"").trim(),n=i+2,id=g("employeeid"),name=g("employeename");
+    if(!id||!name){errs.push("Row "+n+": Employee ID and Name are required");return}
+    if(!ok.test(id)){errs.push("Row "+n+": Employee ID “"+id+"” may use only letters, digits, . - and _");return}
+    if(id.length<6&&!S.emps[id]){errs.push("Row "+n+": Employee ID “"+id+"” must be at least 6 characters");return}
+    if(seen.has(id)){errs.push("Row "+n+": duplicate Employee ID "+id);return}seen.add(id);
+    const dob=nd(g("dateofbirth")),doj=nd(g("dateofjoining"));
+    if(dob===null||doj===null){errs.push("Row "+n+": dates must be DD-MM-YYYY or YYYY-MM-DD");return}
+    const em=g("emailid");if(em&&!/^\S+@\S+\.\S+$/.test(em)){errs.push("Row "+n+": invalid email “"+em+"”");return}
+    rows.push({empId:id,name,gender:g("gender"),dob,doj,mobile:g("mobilenumber"),email:em,manager:g("reportingmanager"),status:g("empstatus")||"Active"})});
+  S.imp={rows,errs};render()}
+
+/* ---------- actions ---------- */
+async function run(fn){if(S.pend)return;S.pend=1;S.err="";S.note="";try{await fn()}catch(e){S.err=(e.code||"").includes("email-already")?"A login for this ID already exists. Try again.":e.message||"Something went wrong";S.pend=0;render(true);return}S.pend=0;render()}
+document.addEventListener("change",e=>{
+  if(e.target.id==="fi")onFile(e.target);
+  if(e.target.id==="mo"){S.mon=e.target.value;if(S.admin)subMonth();render()}
+});
+document.addEventListener("input",e=>{if(e.target.id==="q"){S.q=e.target.value;render(true)}});
+document.addEventListener("keydown",e=>{if(e.key==="Enter"&&(e.target.id==="lp"||e.target.id==="lu"))$('[data-act="login"]').click()});
+document.addEventListener("click",e=>{
+  const b=e.target.closest("[data-act]");if(!b)return;const a=b.dataset.act,d=today(),id=S.empId;
+  if(a==="swap"){e.preventDefault();S.la=!S.la;S.err="";render()}
+  if(a==="login")run(async()=>{const u=$("#lu").value.trim(),p=$("#lp").value;let em=S.la&&!u.includes("@")?u.toLowerCase()+"@att.app":u;
+    try{if(!S.la){const m=await getDoc(doc(db,"loginmeta",u));if(!m.exists())throw 0;em=mail(u,m.data().v)}await signInWithEmailAndPassword(auth,em,p)}catch(x){throw new Error("Invalid ID or password.")}});
+  if(a==="out"){S.err="";S.note="";signOut(auth)}
+  if(a==="demo")run(()=>signInWithEmailAndPassword(auth,b.dataset.u,b.dataset.p));
+  if(a==="tab"){S.tab=b.dataset.k;S.err="";S.note="";render()}
+  if(a==="in"&&!day(id,d)?.in)run(()=>setDoc(doc(db,"att",id+"_"+d),{emp:id,date:d,in:new Date().toISOString(),out:""}));
+  if(a==="outt"&&day(id,d)?.in&&!day(id,d).out)run(()=>updateDoc(doc(db,"att",id+"_"+d),{out:new Date().toISOString()}));
+  if(a==="apply"){const f=$("#lf").value,t=$("#le").value,r=$("#lr").value.trim();
+    run(async()=>{if(!f||!t||t<f||!r)throw new Error("Please enter valid dates and a reason.");await addDoc(collection(db,"leavereq"),{emp:id,name:S.emp.name,type:$("#lt").value,from:f,to:t,reason:r,status:"Pending",at:new Date().toISOString()});S.note="Leave request submitted."})}
+  if(a==="pw"){const n1=$("#n1").value,n2=$("#n2").value;
+    run(async()=>{if(n1.length<6)throw new Error("Password must be at least 6 characters.");if(n1!==n2)throw new Error("Passwords do not match.");if(n1===id)throw new Error("Please choose a password different from your Employee ID.");
+      await updatePassword(auth.currentUser,n1);await setDoc(doc(db,"pw",id),{mustChange:false});S.must=false;S.tab="mark";S.note="Password updated."})}
+  if(a==="new"){S.form={};S.imp=null;render()}
+  if(a==="fx"){S.form=null;render()}
+  if(a==="edit"){S.form={...S.emps[b.dataset.id],empId:b.dataset.id,edit:true};S.imp=null;render()}
+  if(a==="save"){const r=collect(),ed=r.edit;delete r.edit;
+    run(async()=>{if(!r.empId||!r.name)throw new Error("Employee ID and name are required.");if(!ok.test(r.empId))throw new Error("Employee ID may use only letters, digits, . - and _.");
+      if(!ed&&S.emps[r.empId])throw new Error("That Employee ID already exists.");if(r.email&&!/^\S+@\S+\.\S+$/.test(r.email))throw new Error("Email looks invalid.");
+      await createEmp(r);S.form=null;S.note="Saved "+r.name+"."})}
+  if(a==="pick")$("#fi").click();
+  if(a==="tpl")dl("employee-upload-template.csv",TPL);
+  if(a==="imp"&&S.imp?.rows.length&&!S.busy){S.busy=true;render();
+    run(async()=>{let n=0;try{for(const r of S.imp.rows){await createEmp(r);S.emps[r.empId]=S.emps[r.empId]||r;n++}}finally{S.busy=false}S.imp=null;S.note=n+" employee(s) imported."})}
+  if(a==="impx"){S.imp=null;render()}
+  if(a==="link"){const u=location.origin+location.pathname+"?id="+encodeURIComponent(b.dataset.id);navigator.clipboard.writeText(u).then(()=>{S.note="Link copied: "+u;render()},()=>prompt("Copy this link",u))}
+  if(a==="reset")run(async()=>{const x=S.emps[b.dataset.id],v=(x.ver||1)+1;if(b.dataset.id.length<6)throw new Error("ID too short");const uid=await mkUser(b.dataset.id,v);
+    await updateDoc(doc(db,"employees",b.dataset.id),{uid,ver:v});await setDoc(doc(db,"loginmeta",b.dataset.id),{v});await setDoc(doc(db,"pw",b.dataset.id),{mustChange:true});S.note="Password reset: "+x.name+" can now log in with their Employee ID as password and will be asked to set a new one."});
+  if(a==="del"){S.del=b.dataset.id;render()}
+  if(a==="delx"){S.del=null;render()}
+  if(a==="del2")run(async()=>{await deleteDoc(doc(db,"employees",b.dataset.id));await deleteDoc(doc(db,"pw",b.dataset.id));S.del=null;S.note="Employee deleted (attendance history is kept)."});
+  if(a==="lv")run(()=>updateDoc(doc(db,"leavereq",b.dataset.i),{status:b.dataset.s}));
+  if(a==="csv")dl("attendance-"+S.mon+".csv",["Name,ID,Days present,Late,Leave days,Absent",...report().map(r=>[r.n,r.c,r.p,r.l,r.lv,r.ab].map(csvq).join(","))].join("\n"));
+});
+
+let D0=today();setInterval(()=>{if(!DEMO&&today()!==D0)location.reload();const c=$("#clk");if(c)c.textContent=new Date().toLocaleString([],{weekday:"long",day:"numeric",month:"long",hour:"2-digit",minute:"2-digit",second:"2-digit"})},1000);
+
+/* ---------- demo backend: a tiny in-memory stand-in for Firebase ---------- */
+function demo(){
+  const D={},Ls=new Set(),US={},rid=()=>Math.random().toString(36).slice(2,12);
+  const put=(c,i,v)=>{(D[c]=D[c]||{})[i]=structuredClone(v)},get=(c,i)=>D[c]?.[i],ping=()=>Ls.forEach(f=>f());
+  const snap=(c,i)=>({id:i,exists:()=>!!get(c,i),data:()=>structuredClone(get(c,i))});
+  const match=q=>Object.keys(D[q.col]||{}).filter(i=>(q.w||[]).every(([f,o,x])=>{const v=D[q.col][i][f];return o==="=="?v===x:o===">="?v>=x:v<=x})).map(i=>snap(q.col,i));
+  const F={getFirestore:()=>({}),doc:(_,c,i)=>({col:c,id:i}),collection:(_,c)=>({col:c}),where:(f,o,v)=>[f,o,v],query:(c,...w)=>({col:c.col,w}),
+    getDoc:async r=>snap(r.col,r.id),getDocs:async q=>{const d=match(q);return{empty:!d.length,docs:d}},
+    setDoc:async(r,v)=>{put(r.col,r.id,v);ping()},updateDoc:async(r,v)=>{put(r.col,r.id,{...get(r.col,r.id),...v});ping()},
+    deleteDoc:async r=>{D[r.col]&&delete D[r.col][r.id];ping()},addDoc:async(c,v)=>{const i=rid();put(c.col,i,v);ping();return{id:i}},
+    onSnapshot:(q,f)=>{const g=()=>f({docs:match(q)});Ls.add(g);setTimeout(g);return()=>Ls.delete(g)}};
+  const Au={getAuth:a=>a.au||(a.au={currentUser:null}),
+    signInWithEmailAndPassword:async(a,e,p)=>{const u=US[e];if(!u||u.p!==p)throw{code:"auth/invalid-credential"};a.currentUser={uid:u.uid};a.fire&&a.fire(a.currentUser)},
+    createUserWithEmailAndPassword:async(a,e,p)=>{if(US[e])throw{code:"auth/email-already-in-use"};const uid="u_"+rid();US[e]={uid,p};return{user:{uid}}},
+    signOut:async a=>{a.currentUser=null;a.fire&&a.fire(null)},
+    onAuthStateChanged:(a,f)=>{a.fire=f;setTimeout(()=>f(a.currentUser));return()=>{}},
+    updatePassword:async(u,p)=>{Object.values(US).find(x=>x.uid===u.uid).p=p}};
+  const at=(n,h,m)=>{const d=new Date();d.setDate(d.getDate()-n);d.setHours(h,m,0,0);return d};
+  const E=[["EMP001","Anita Sharma","Female","Rahul Menon"],["EMP002","Karthik Raj","Male","Rahul Menon"],["EMP003","Meera Iyer","Female","Rahul Menon"],["EMP004","Arjun Verma","Male","Sana Khan"],["EMP005","Priya Nair","Female","Sana Khan"],["EMP006","Imran Sheikh","Male","Sana Khan"],["EMP007","Lakshmi Devi","Female","Rahul Menon"],["EMP008","Vikram Patel","Male","Sana Khan"],["EMP009","Sneha Reddy","Female","Rahul Menon"],["EMP010","Divya Nair","Female","Sana Khan"]];
+  const ST=["Active","Probation","Active","Active","Active","Notice Period","Active","Resigned","Active","Active"];
+  E.forEach(([id,name,g,m],k)=>{
+    put("employees",id,{empId:id,name,gender:g,dob:"1990-0"+(k%9+1)+"-1"+k,doj:"2022-0"+(k%9+1)+"-01",mobile:"98765432"+pad(10+k),email:name.split(" ")[0].toLowerCase()+"@example.com",manager:m,status:ST[k],uid:"u_"+id,ver:1});
+    put("loginmeta",id,{v:1});put("pw",id,{mustChange:id==="EMP010"});US[mail(id,1)]={uid:"u_"+id,p:id==="EMP010"?id:"demo1234"};
+    if(id==="EMP010")return;
+    for(let n=0;n<28;n++){const dd=at(n,0,0);if(dd.getDay()===0)continue;const r=(k*7+n*13+k*n)%11;if(r===0&&n>0)continue;if(n===0&&r%2)continue;
+      const date=ymd(dd);put("att",id+"_"+date,{emp:id,date,in:(r>7?at(n,9,31+r*2):at(n,9,r*4+(k%3)*3)).toISOString(),out:n===0?"":at(n,17,30+r).toISOString()})}
+  });
+  const lv=(id,type,a,b,reason,status)=>put("leavereq",rid(),{emp:id,name:E.find(x=>x[0]===id)[1],type,from:ymd(at(a,0,0)),to:ymd(at(b,0,0)),reason,status,at:new Date().toISOString()});
+  lv("EMP002","Sick",-1,-2,"Fever, doctor advised rest","Pending");lv("EMP005","Casual",-6,-6,"Family function","Pending");
+  lv("EMP004","Earned",0,-1,"Annual trip","Approved");lv("EMP006","Casual",9,8,"Personal work","Approved");lv("EMP009","Sick",5,5,"Not feeling well","Rejected");
+  US["sagar@att.app"]={uid:"admin1",p:"123456"};put("admins","admin1",{});
+  return{A:{initializeApp:()=>({})},Au,F};
+}
+</script></body></html>
